@@ -757,12 +757,359 @@ void secp256k1_elgamal_bsgs_ctx_destroy(secp256k1_elgamal_bsgs_ctx *bsgs_ctx)
   memset(bsgs_ctx, 0, sizeof(*bsgs_ctx));
   free(bsgs_ctx);
 }
+
+/* =========================================================================
+ * BSGS search core (shared by the single- and multi-threaded solvers)
+ *
+ * 3-phase windowed loop:
+ *   Phase 1: accumulate W Jacobian Q points, check direct j*MG == target
+ *            — 0 inversions.
+ *   Phase 2: batch invert W Z-coordinates via TreeMon — 1 inversion total.
+ *   Phase 3: extract x64 from z_inv, cuckoo lookup, verify candidates
+ *            — 0 inversions.
+ *
+ * Inversions per step: 1/W  (vs 1 per step without TreeMon).
+ *
+ * Giant step Q = target - j*MG.  A match occurs when Q == i*G for some
+ * baby i, giving m = j*M + i  (or j*M - i for the negation shortcut).
+ * ========================================================================= */
+
+/* Cleanse n bytes of a heap buffer that held secret-derived data, then free. */
+static void bsgs_free_cleansed(void *p, size_t n)
+{
+  if (!p)
+    return;
+  OPENSSL_cleanse(p, n);
+  free(p);
+}
+
+/* Direct baby lookup for the j=0 giant step: the target itself is a baby
+ * entry (m = i). Returns 1 and sets *out_m on a verified hit. */
+static int bsgs_baby_lookup(const secp256k1_elgamal_bsgs_ctx *b,
+                            const unsigned char target33[33], uint64_t *out_m)
+{
+  int hit = 0;
+  unsigned char txb[32];
+  memcpy(txb, target33 + 1, 32);
+  uint32_t cands[CUCKOO_K + CUCKOO_STASH_SZ];
+  int nc = map_get_all(&b->baby, txb, cands);
+  for (int ci = 0; ci < nc && !hit; ci++)
+  {
+    if (verify_candidate(b->ctx, (uint64_t)cands[ci], target33))
+    {
+      *out_m = (uint64_t)cands[ci];
+      hit = 1;
+    }
+  }
+  OPENSSL_cleanse(txb, sizeof(txb));
+  OPENSSL_cleanse(cands, sizeof(cands));
+  return hit;
+}
+
+/* State shared by the workers of one parallel search. The single-threaded
+ * solver passes NULL, and a build without pthreads never creates one. */
+#if defined(MPT_BSGS_HAVE_PTHREAD)
+typedef struct
+{
+  atomic_int found;
+  pthread_mutex_t mu;
+} bsgs_shared;
+#else
+typedef struct bsgs_shared bsgs_shared;
+#endif
+
+/* Whether another worker has already published a hit. */
+static int bsgs_stop_requested(bsgs_shared *sh)
+{
+#if defined(MPT_BSGS_HAVE_PTHREAD)
+  return sh && atomic_load_explicit(&sh->found, memory_order_relaxed);
+#else
+  (void)sh;
+  return 0;
+#endif
+}
+
+/* Record a hit. With sh == NULL (single-threaded) the value is stored
+ * directly; otherwise the first writer wins under sh->mu. Competing hits
+ * cannot disagree because distinct j-chunks cover disjoint plaintexts, so the
+ * mutex only orders the store. */
+static void bsgs_publish(bsgs_shared *sh, uint64_t *out_m, uint64_t m)
+{
+#if defined(MPT_BSGS_HAVE_PTHREAD)
+  if (sh)
+  {
+    pthread_mutex_lock(&sh->mu);
+    if (!atomic_load_explicit(&sh->found, memory_order_relaxed))
+    {
+      *out_m = m;
+      atomic_store_explicit(&sh->found, 1, memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&sh->mu);
+    return;
+  }
+#else
+  (void)sh;
+#endif
+  *out_m = m;
+}
+
+/* Search giant steps j in [j_start, j_end) for the plaintext of target.
+ *
+ * W is the window size and must be a power of 2 (TreeMon batch inversion).
+ * The caller handles j=0 (see bsgs_baby_lookup) and passes j_start >= 1.
+ * `sh` is NULL for a single-threaded search; otherwise its `found` flag is
+ * polled once per window and once per tail step so that all workers stop
+ * after the first hit, and hits are published through bsgs_publish().
+ *
+ * Returns 1 if this call found the plaintext (stored in *out_m), 0 if the
+ * range was exhausted, a direct hit was out of range, or another thread
+ * signalled `found`, and -1 on resource failure (scratch allocation or
+ * starting-point computation), in which case the range was not fully
+ * searched. */
+static int bsgs_search_range(const secp256k1_elgamal_bsgs_ctx *b,
+                             const secp256k1_pubkey *target_pm,
+                             const unsigned char target33[33],
+                             const secp256k1_ge *target_ge, uint64_t j_start,
+                             uint64_t j_end, size_t W, bsgs_shared *sh,
+                             uint64_t *out_m)
+{
+  const secp256k1_context *ctx = b->ctx;
+  int rc = 0;
+
+  /* Qj = target - j*MG is secret-derived; it is declared here so that every
+   * exit through `done` can cleanse it. */
+  secp256k1_gej Qj;
+  secp256k1_gej_set_infinity(&Qj);
+
+  secp256k1_gej *Q_win = (secp256k1_gej *)malloc(W * sizeof(secp256k1_gej));
+  uint64_t *j_win = (uint64_t *)malloc(W * sizeof(uint64_t));
+  secp256k1_fe *bt1 = (secp256k1_fe *)malloc(2 * W * sizeof(secp256k1_fe));
+  secp256k1_fe *bt2 = (secp256k1_fe *)malloc(2 * W * sizeof(secp256k1_fe));
+  if (!Q_win || !j_win || !bt1 || !bt2)
+  {
+    rc = -1;
+    goto done;
+  }
+
+  uint64_t j = j_start;
+
+  /* Starting point: jMG = j_start*M*G, Q = target - jMG. For j_start = 1 these
+   * are the precomputed MG and -MG. */
+  secp256k1_ge jMG_ge, neg_jMG_ge;
+  if (j == 1)
+  {
+    jMG_ge = b->MG_ge;
+    neg_jMG_ge = b->neg_MG_ge;
+  }
+  else
+  {
+    unsigned char jm_sc[32];
+    secp256k1_pubkey jMG_pub;
+    mpt_uint64_to_scalar(jm_sc, j * b->M);
+    if (!secp256k1_ec_pubkey_create(ctx, &jMG_pub, jm_sc))
+    {
+      rc = -1;
+      goto done;
+    }
+    pubkey_to_ge(&jMG_pub, &jMG_ge);
+    ge_negate(&neg_jMG_ge, &jMG_ge);
+  }
+
+  pubkey_to_gej(target_pm, &Qj);
+  secp256k1_gej_add_ge(&Qj, &Qj, &neg_jMG_ge);
+
+  /* jMGj tracks j*MG in Jacobian for the direct equality check. */
+  secp256k1_gej jMGj;
+  secp256k1_gej_set_ge(&jMGj, &jMG_ge);
+
+  uint64_t max_m =
+      (b->bits_total < 64) ? ((1ULL << b->bits_total) - 1) : UINT64_MAX;
+
+  /* Windowed main loop — full W-sized batches. Every exit from this loop and
+   * from the tail loop below goes through `done`, so no path resumes with a
+   * half-advanced (j, Qj, jMGj) state. */
+  while (j + (uint64_t)W <= j_end)
+  {
+    if (bsgs_stop_requested(sh))
+      goto done;
+
+    for (size_t w = 0; w < W; w++)
+    {
+      /* Direct check: j*MG == target → m = j*M (baby i = 0). A direct hit
+       * uniquely determines m; Qj is the point at infinity here and must not
+       * reach batch inversion, so resolve the range check and return now.
+       * m = j*M out of range (only possible at j = J, m = 2^bits_total)
+       * means the plaintext is out of range: report not-found. */
+      if (gej_eq_ge(&jMGj, target_ge))
+      {
+        uint64_t cand = (j + (uint64_t)w) * b->M;
+        if (cand <= max_m)
+        {
+          bsgs_publish(sh, out_m, cand);
+          rc = 1;
+        }
+        goto done;
+      }
+      Q_win[w] = Qj;
+      j_win[w] = j + (uint64_t)w;
+      secp256k1_gej_add_ge(&Qj, &Qj, &b->neg_MG_ge);
+      secp256k1_gej_add_ge(&jMGj, &jMGj, &b->MG_ge);
+    }
+    j += (uint64_t)W;
+
+    /* Batch invert W Z-coordinates. */
+    for (size_t w = 0; w < W; w++)
+    {
+      bt1[W + w] = Q_win[w].z;
+      secp256k1_fe_normalize_var(&bt1[W + w]);
+    }
+    fe_batch_invert_tree(bt1, bt2, W);
+
+    /* Lookup phase. */
+    for (size_t w = 0; w < W; w++)
+    {
+      unsigned char qxb[32];
+      gej_xb32_from_zinv(&Q_win[w], &bt2[W + w], qxb);
+
+      uint32_t cands[CUCKOO_K + CUCKOO_STASH_SZ];
+      int nc = map_get_all(&b->baby, qxb, cands);
+      for (int ci = 0; ci < nc && !rc; ci++)
+      {
+        uint64_t m1 = j_win[w] * b->M + (uint64_t)cands[ci];
+        uint64_t m2 = j_win[w] * b->M - (uint64_t)cands[ci];
+        if (m1 <= max_m && verify_candidate(ctx, m1, target33))
+        {
+          bsgs_publish(sh, out_m, m1);
+          rc = 1;
+        }
+        else if (m2 >= 1 && m2 <= max_m && verify_candidate(ctx, m2, target33))
+        {
+          bsgs_publish(sh, out_m, m2);
+          rc = 1;
+        }
+      }
+      OPENSSL_cleanse(qxb, sizeof(qxb));
+      OPENSSL_cleanse(cands, sizeof(cands));
+      if (rc)
+        goto done;
+    }
+  }
+
+  /* Tail loop — remaining steps that don't fill a full window. */
+  for (; j < j_end; j++)
+  {
+    if (bsgs_stop_requested(sh))
+      goto done;
+
+    if (gej_eq_ge(&jMGj, target_ge))
+    {
+      uint64_t cand = j * b->M;
+      if (cand <= max_m)
+      {
+        bsgs_publish(sh, out_m, cand);
+        rc = 1;
+      }
+      goto done;
+    }
+
+    secp256k1_ge Q_ge;
+    secp256k1_ge_set_gej(&Q_ge, &Qj);
+
+    unsigned char qxb[32];
+    ge_xb32(&Q_ge, qxb);
+
+    uint32_t cands[CUCKOO_K + CUCKOO_STASH_SZ];
+    int nc = map_get_all(&b->baby, qxb, cands);
+    for (int ci = 0; ci < nc && !rc; ci++)
+    {
+      uint64_t m1 = j * b->M + (uint64_t)cands[ci];
+      uint64_t m2 = j * b->M - (uint64_t)cands[ci];
+      if (m1 <= max_m && verify_candidate(ctx, m1, target33))
+      {
+        bsgs_publish(sh, out_m, m1);
+        rc = 1;
+      }
+      else if (m2 >= 1 && m2 <= max_m && verify_candidate(ctx, m2, target33))
+      {
+        bsgs_publish(sh, out_m, m2);
+        rc = 1;
+      }
+    }
+    OPENSSL_cleanse(qxb, sizeof(qxb));
+    OPENSSL_cleanse(cands, sizeof(cands));
+    OPENSSL_cleanse(&Q_ge, sizeof(Q_ge));
+    if (rc)
+      goto done;
+
+    secp256k1_gej_add_ge(&Qj, &Qj, &b->neg_MG_ge);
+    secp256k1_gej_add_ge(&jMGj, &jMGj, &b->MG_ge);
+  }
+
+done:
+  bsgs_free_cleansed(Q_win, W * sizeof(secp256k1_gej));
+  bsgs_free_cleansed(j_win, W * sizeof(uint64_t));
+  bsgs_free_cleansed(bt1, 2 * W * sizeof(secp256k1_fe));
+  bsgs_free_cleansed(bt2, 2 * W * sizeof(secp256k1_fe));
+  OPENSSL_cleanse(&Qj, sizeof(Qj));
+  return rc;
+}
+
+/* =========================================================================
+ * Single-threaded BSGS solver
+ *
+ * j=0 baby lookup, then bsgs_search_range() over giant steps j = 1 .. J
+ * inclusive.
+ * ========================================================================= */
+
+static int bsgs_solve(const secp256k1_elgamal_bsgs_ctx *b,
+                      const secp256k1_pubkey *target_pm, int window,
+                      uint64_t *out_m)
+{
+  const secp256k1_context *ctx = b->ctx;
+
+  /* Serialize target once for verify_candidate() calls. */
+  unsigned char t33[33];
+  size_t t33_len = 33;
+  if (!secp256k1_ec_pubkey_serialize(ctx, t33, &t33_len, target_pm,
+                                     SECP256K1_EC_COMPRESSED) ||
+      t33_len != 33)
+  {
+    OPENSSL_cleanse(t33, sizeof(t33));
+    return 0;
+  }
+
+  /* j=0 check: target itself is a baby entry (m = i, giant step = 0). */
+  if (bsgs_baby_lookup(b, t33, out_m))
+  {
+    OPENSSL_cleanse(t33, sizeof(t33));
+    return 1;
+  }
+
+  secp256k1_ge target_ge;
+  pubkey_to_ge(target_pm, &target_ge);
+
+  /* Ensure window is at least 1 and a power of 2. */
+  size_t W = (size_t)(window < 1 ? 1 : window);
+  {
+    size_t w = 1;
+    while (w < W)
+      w <<= 1;
+    W = w;
+  }
+
+  int found = bsgs_search_range(b, target_pm, t33, &target_ge, 1, b->J + 1, W,
+                                NULL, out_m) == 1;
+  OPENSSL_cleanse(t33, sizeof(t33));
+  OPENSSL_cleanse(&target_ge, sizeof(target_ge));
+  return found;
+}
+
 /* =========================================================================
  * Multi-threaded BSGS solver
  *
- * Runs the same giant-step search as bsgs_solve() (see its comment for the
- * 3-phase windowed loop and the m = j*M +/- i scheme) but splits the work
- * across N worker threads:
+ * Runs the same giant-step search as bsgs_solve() (both call
+ * bsgs_search_range(); see its comment for the 3-phase windowed loop and the
+ * m = j*M +/- i scheme) but splits the work across N worker threads:
  *
  *   - j=0 is handled once, up front, on the calling thread: a direct baby
  *     lookup for Pm = i*G. Only the j >= 1 range is parallelized.
@@ -775,9 +1122,13 @@ void secp256k1_elgamal_bsgs_ctx_destroy(secp256k1_elgamal_bsgs_ctx *bsgs_ctx)
  *     Each worker allocates its own O(W) Jacobian/field scratch buffers.
  *   - A shared atomic `found` flag gives early exit: every worker polls it
  *     and stops once any thread has a hit. The first writer wins under
- *     `found_mu`; because different j-chunks map to disjoint plaintexts there
- *     is at most one true solution, so the mutex only orders the store, it
+ *     the shared mutex; because different j-chunks map to disjoint plaintexts
+ * there is at most one true solution, so the mutex only orders the store, it
  *     does not pick between competing answers.
+ *   - A worker whose range could not be searched (scratch allocation or
+ *     starting-point failure) stops without a hit. The public API has no
+ *     error channel, so the call reports not-found unless another worker
+ *     finds the plaintext.
  *
  * Falls back to bsgs_solve() when threads <= 1.
  *
@@ -795,215 +1146,18 @@ typedef struct
   uint64_t j_start;
   uint64_t j_end;
   int window;
-  atomic_int *found;
+  bsgs_shared *shared;
   uint64_t *found_m;
-  pthread_mutex_t *found_mu;
 } bsgs_worker_args;
+
 static void *bsgs_worker_thread(void *argp)
 {
   bsgs_worker_args *a = (bsgs_worker_args *)argp;
-  const secp256k1_elgamal_bsgs_ctx *b = a->b;
-  size_t W = (size_t)a->window;
-  const secp256k1_context *ctx = b->ctx;
-
-  secp256k1_gej *Q_win = (secp256k1_gej *)malloc(W * sizeof(secp256k1_gej));
-  uint64_t *j_win = (uint64_t *)malloc(W * sizeof(uint64_t));
-  secp256k1_fe *bt1 = (secp256k1_fe *)malloc(2 * W * sizeof(secp256k1_fe));
-  secp256k1_fe *bt2 = (secp256k1_fe *)malloc(2 * W * sizeof(secp256k1_fe));
-  if (!Q_win || !j_win || !bt1 || !bt2)
-  {
-    free(Q_win);
-    free(j_win);
-    free(bt1);
-    free(bt2);
-    return NULL;
-  }
-
-  /* Compute starting point: Q = Pm - j_start * M * G */
-  uint64_t j = a->j_start;
-  unsigned char jm_sc[32];
-  mpt_uint64_to_scalar(jm_sc, j * b->M);
-  secp256k1_pubkey jMG_pub;
-  if (!secp256k1_ec_pubkey_create(ctx, &jMG_pub, jm_sc))
-  {
-    free(Q_win);
-    free(j_win);
-    free(bt1);
-    free(bt2);
-    return NULL;
-  }
-
-  secp256k1_gej jMGj;
-  pubkey_to_gej(&jMG_pub, &jMGj);
-
-  secp256k1_ge jMG_ge, neg_jMG_ge;
-  pubkey_to_ge(&jMG_pub, &jMG_ge);
-  ge_negate(&neg_jMG_ge, &jMG_ge);
-
-  secp256k1_gej Qj;
-  pubkey_to_gej(&a->targetPm, &Qj);
-  secp256k1_gej_add_ge(&Qj, &Qj, &neg_jMG_ge);
-
-  uint64_t max_m =
-      (b->bits_total < 64) ? ((1ULL << b->bits_total) - 1) : UINT64_MAX;
-
-  /* Windowed main loop */
-  while (j + (uint64_t)W <= a->j_end)
-  {
-    if (atomic_load_explicit(a->found, memory_order_relaxed))
-      break;
-
-    for (size_t w = 0; w < W; w++)
-    {
-      if (gej_eq_ge(&jMGj, &a->target_ge))
-      {
-        uint64_t cand = (j + (uint64_t)w) * b->M;
-        if (cand <= max_m)
-        {
-          pthread_mutex_lock(a->found_mu);
-          if (!atomic_load_explicit(a->found, memory_order_relaxed))
-          {
-            *a->found_m = cand;
-            atomic_store_explicit(a->found, 1, memory_order_relaxed);
-          }
-          pthread_mutex_unlock(a->found_mu);
-        }
-        /* As in bsgs_solve(): a direct hit determines m, and Qj is now the
-         * point at infinity, so stop here even when m is out of range. */
-        free(Q_win);
-        free(j_win);
-        free(bt1);
-        free(bt2);
-        return NULL;
-      }
-      Q_win[w] = Qj;
-      j_win[w] = j + (uint64_t)w;
-      secp256k1_gej_add_ge(&Qj, &Qj, &b->neg_MG_ge);
-      secp256k1_gej_add_ge(&jMGj, &jMGj, &b->MG_ge);
-    }
-    j += (uint64_t)W;
-
-    for (size_t w = 0; w < W; w++)
-    {
-      bt1[W + w] = Q_win[w].z;
-      secp256k1_fe_normalize_var(&bt1[W + w]);
-    }
-    fe_batch_invert_tree(bt1, bt2, W);
-
-    int found_in_window = 0;
-    for (size_t w = 0; w < W; w++)
-    {
-      if (atomic_load_explicit(a->found, memory_order_relaxed))
-      {
-        found_in_window = 1;
-        break;
-      }
-      unsigned char qxb[32];
-      gej_xb32_from_zinv(&Q_win[w], &bt2[W + w], qxb);
-      uint32_t cands[CUCKOO_K + CUCKOO_STASH_SZ];
-      int nc = map_get_all(&b->baby, qxb, cands);
-      for (int ci = 0; ci < nc && !found_in_window; ci++)
-      {
-        uint64_t m1 = j_win[w] * b->M + (uint64_t)cands[ci];
-        uint64_t m2 = j_win[w] * b->M - (uint64_t)cands[ci];
-        if (m1 <= max_m && verify_candidate(ctx, m1, a->target33))
-        {
-          pthread_mutex_lock(a->found_mu);
-          if (!atomic_load_explicit(a->found, memory_order_relaxed))
-          {
-            *a->found_m = m1;
-            atomic_store_explicit(a->found, 1, memory_order_relaxed);
-          }
-          pthread_mutex_unlock(a->found_mu);
-          found_in_window = 1;
-        }
-        else if (m2 >= 1 && m2 <= max_m &&
-                 verify_candidate(ctx, m2, a->target33))
-        {
-          pthread_mutex_lock(a->found_mu);
-          if (!atomic_load_explicit(a->found, memory_order_relaxed))
-          {
-            *a->found_m = m2;
-            atomic_store_explicit(a->found, 1, memory_order_relaxed);
-          }
-          pthread_mutex_unlock(a->found_mu);
-          found_in_window = 1;
-        }
-      }
-    }
-    if (found_in_window)
-      break;
-  }
-
-  /* Remaining steps (< W) */
-  while (j < a->j_end && !atomic_load_explicit(a->found, memory_order_relaxed))
-  {
-    if (gej_eq_ge(&jMGj, &a->target_ge))
-    {
-      uint64_t cand = j * b->M;
-      if (cand <= max_m)
-      {
-        pthread_mutex_lock(a->found_mu);
-        if (!atomic_load_explicit(a->found, memory_order_relaxed))
-        {
-          *a->found_m = cand;
-          atomic_store_explicit(a->found, 1, memory_order_relaxed);
-        }
-        pthread_mutex_unlock(a->found_mu);
-      }
-      break;
-    }
-    secp256k1_ge Q_ge;
-    secp256k1_ge_set_gej(&Q_ge, &Qj);
-    unsigned char qxb[32];
-    ge_xb32(&Q_ge, qxb);
-    uint32_t cands[CUCKOO_K + CUCKOO_STASH_SZ];
-    int nc = map_get_all(&b->baby, qxb, cands);
-    int got_it = 0;
-    for (int ci = 0; ci < nc && !got_it; ci++)
-    {
-      uint64_t m1 = j * b->M + (uint64_t)cands[ci];
-      uint64_t m2 = j * b->M - (uint64_t)cands[ci];
-      if (m1 <= max_m && verify_candidate(ctx, m1, a->target33))
-      {
-        pthread_mutex_lock(a->found_mu);
-        if (!atomic_load_explicit(a->found, memory_order_relaxed))
-        {
-          *a->found_m = m1;
-          atomic_store_explicit(a->found, 1, memory_order_relaxed);
-        }
-        pthread_mutex_unlock(a->found_mu);
-        got_it = 1;
-      }
-      else if (m2 >= 1 && m2 <= max_m && verify_candidate(ctx, m2, a->target33))
-      {
-        pthread_mutex_lock(a->found_mu);
-        if (!atomic_load_explicit(a->found, memory_order_relaxed))
-        {
-          *a->found_m = m2;
-          atomic_store_explicit(a->found, 1, memory_order_relaxed);
-        }
-        pthread_mutex_unlock(a->found_mu);
-        got_it = 1;
-      }
-    }
-    if (got_it)
-      break;
-    secp256k1_gej_add_ge(&Qj, &Qj, &b->neg_MG_ge);
-    secp256k1_gej_add_ge(&jMGj, &jMGj, &b->MG_ge);
-    j++;
-  }
-
-  free(Q_win);
-  free(j_win);
-  free(bt1);
-  free(bt2);
+  (void)bsgs_search_range(a->b, &a->targetPm, a->target33, &a->target_ge,
+                          a->j_start, a->j_end, (size_t)a->window, a->shared,
+                          a->found_m);
   return NULL;
 }
-/* Forward declaration for bsgs_solve_parallel */
-static int bsgs_solve(const secp256k1_elgamal_bsgs_ctx *b,
-                      const secp256k1_pubkey *target_pm, int window,
-                      uint64_t *out_m);
 
 static int bsgs_solve_parallel(const secp256k1_elgamal_bsgs_ctx *b,
                                const secp256k1_pubkey *target_pm, int window,
@@ -1023,18 +1177,8 @@ static int bsgs_solve_parallel(const secp256k1_elgamal_bsgs_ctx *b,
     return 0;
 
   /* j=0: direct baby lookup for Pm = i*G */
-  unsigned char txb[32];
-  memcpy(txb, t33 + 1, 32);
-  {
-    uint32_t cands[CUCKOO_K + CUCKOO_STASH_SZ];
-    int nc = map_get_all(&b->baby, txb, cands);
-    for (int ci = 0; ci < nc; ci++)
-      if (verify_candidate(ctx, (uint64_t)cands[ci], t33))
-      {
-        *out_m = (uint64_t)cands[ci];
-        return 1;
-      }
-  }
+  if (bsgs_baby_lookup(b, t33, out_m))
+    return 1;
 
   uint64_t J = b->J;
   if (J <= 1)
@@ -1052,10 +1196,10 @@ static int bsgs_solve_parallel(const secp256k1_elgamal_bsgs_ctx *b,
     return 0;
   }
 
-  atomic_int found = 0;
+  bsgs_shared shared;
+  atomic_init(&shared.found, 0);
   uint64_t found_m = 0;
-  pthread_mutex_t found_mu;
-  if (pthread_mutex_init(&found_mu, NULL) != 0)
+  if (pthread_mutex_init(&shared.mu, NULL) != 0)
   {
     free(tids);
     free(args);
@@ -1085,9 +1229,8 @@ static int bsgs_solve_parallel(const secp256k1_elgamal_bsgs_ctx *b,
     args[t].j_start = jcur;
     args[t].j_end = jcur + take;
     args[t].window = window;
-    args[t].found = &found;
+    args[t].shared = &shared;
     args[t].found_m = &found_m;
-    args[t].found_mu = &found_mu;
     jcur += take;
     /* If a thread cannot be spawned (e.g. EAGAIN at a thread limit, or ENOTSUP
      * on a build without thread support), search this chunk on the calling
@@ -1106,254 +1249,17 @@ static int bsgs_solve_parallel(const secp256k1_elgamal_bsgs_ctx *b,
   for (int t = 0; t < nstarted; t++)
     pthread_join(tids[t], NULL);
 
-  int ok = atomic_load_explicit(&found, memory_order_relaxed);
+  int ok = atomic_load_explicit(&shared.found, memory_order_relaxed);
   if (ok)
     *out_m = found_m;
 
-  pthread_mutex_destroy(&found_mu);
+  pthread_mutex_destroy(&shared.mu);
   free(tids);
   free(args);
   return ok;
 }
 
 #endif /* MPT_BSGS_HAVE_PTHREAD */
-
-/* =========================================================================
- * Single-threaded BSGS solver
- *
- * 3-phase windowed loop:
- *   Phase 1: accumulate W Jacobian Q points, check direct j*MG == target
- *            — 0 inversions.
- *   Phase 2: batch invert W Z-coordinates via TreeMon — 1 inversion total.
- *   Phase 3: extract x64 from z_inv, cuckoo lookup, verify candidates
- *            — 0 inversions.
- *
- * Inversions per step: 1/W  (vs 1 per step without TreeMon).
- *
- * Giant step Q = target - j*MG.  A match occurs when Q == i*G for some
- * baby i, giving m = j*M + i  (or j*M - i for the negation shortcut).
- * ========================================================================= */
-
-/* Cleanse n bytes of a heap buffer that held secret-derived data, then free. */
-static void bsgs_free_cleansed(void *p, size_t n)
-{
-  if (!p)
-    return;
-  OPENSSL_cleanse(p, n);
-  free(p);
-}
-
-/* Cleanse the secret-derived stack state of bsgs_solve(). */
-static void bsgs_solve_wipe(unsigned char t33[33], secp256k1_ge *target_ge,
-                            secp256k1_gej *Qj)
-{
-  OPENSSL_cleanse(t33, 33);
-  OPENSSL_cleanse(target_ge, sizeof(*target_ge));
-  OPENSSL_cleanse(Qj, sizeof(*Qj));
-}
-
-static int bsgs_solve(const secp256k1_elgamal_bsgs_ctx *b,
-                      const secp256k1_pubkey *target_pm, int window,
-                      uint64_t *out_m)
-{
-  const secp256k1_context *ctx = b->ctx;
-
-  /* Serialize target once for verify_candidate() calls. */
-  unsigned char t33[33];
-  size_t t33_len = 33;
-  if (!secp256k1_ec_pubkey_serialize(ctx, t33, &t33_len, target_pm,
-                                     SECP256K1_EC_COMPRESSED) ||
-      t33_len != 33)
-  {
-    OPENSSL_cleanse(t33, sizeof(t33));
-    return 0;
-  }
-
-  /* j=0 check: target itself is a baby entry (m = i, giant step = 0). */
-  {
-    unsigned char txb[32];
-    memcpy(txb, t33 + 1, 32);
-    uint32_t cands[CUCKOO_K + CUCKOO_STASH_SZ];
-    int nc = map_get_all(&b->baby, txb, cands);
-    for (int ci = 0; ci < nc; ci++)
-    {
-      if (verify_candidate(ctx, (uint64_t)cands[ci], t33))
-      {
-        *out_m = (uint64_t)cands[ci];
-        OPENSSL_cleanse(txb, sizeof(txb));
-        OPENSSL_cleanse(cands, sizeof(cands));
-        OPENSSL_cleanse(t33, sizeof(t33));
-        return 1;
-      }
-    }
-    OPENSSL_cleanse(txb, sizeof(txb));
-    OPENSSL_cleanse(cands, sizeof(cands));
-  }
-
-  secp256k1_ge target_ge;
-  pubkey_to_ge(target_pm, &target_ge);
-
-  /* Qj = target - 1*MG (Q for first giant step j=1) */
-  secp256k1_gej Qj;
-  pubkey_to_gej(target_pm, &Qj);
-  secp256k1_gej_add_ge(&Qj, &Qj, &b->neg_MG_ge);
-
-  /* jMGj tracks j*MG in Jacobian for the direct equality check. */
-  secp256k1_gej jMGj;
-  secp256k1_gej_set_ge(&jMGj, &b->MG_ge);
-
-  /* Ensure window is at least 1 and a power of 2. */
-  size_t W = (size_t)(window < 1 ? 1 : window);
-  {
-    size_t w = 1;
-    while (w < W)
-      w <<= 1;
-    W = w;
-  }
-
-  secp256k1_gej *Q_win = (secp256k1_gej *)malloc(W * sizeof(secp256k1_gej));
-  uint64_t *j_win = (uint64_t *)malloc(W * sizeof(uint64_t));
-  secp256k1_fe *bt1 = (secp256k1_fe *)malloc(2 * W * sizeof(secp256k1_fe));
-  secp256k1_fe *bt2 = (secp256k1_fe *)malloc(2 * W * sizeof(secp256k1_fe));
-
-  if (!Q_win || !j_win || !bt1 || !bt2)
-  {
-    bsgs_free_cleansed(Q_win, W * sizeof(secp256k1_gej));
-    bsgs_free_cleansed(j_win, W * sizeof(uint64_t));
-    bsgs_free_cleansed(bt1, 2 * W * sizeof(secp256k1_fe));
-    bsgs_free_cleansed(bt2, 2 * W * sizeof(secp256k1_fe));
-    bsgs_solve_wipe(t33, &target_ge, &Qj);
-    return 0;
-  }
-
-  uint64_t max_m =
-      (b->bits_total < 64) ? ((1ULL << b->bits_total) - 1) : UINT64_MAX;
-  int result = 0;
-  uint64_t j = 1;
-
-  /* Windowed main loop — full W-sized batches. */
-  while (j + (uint64_t)W <= b->J + 1 && !result)
-  {
-    for (size_t w = 0; w < W; w++)
-    {
-      /* Direct check: j*MG == target → m = j*M (baby i = 0). A direct hit
-       * uniquely determines m; Qj is the point at infinity here and must not
-       * reach batch inversion, so resolve the range check and return now.
-       * m = j*M out of range (only possible at j = J, m = 2^bits_total)
-       * means the plaintext is out of range: report not-found. */
-      if (gej_eq_ge(&jMGj, &target_ge))
-      {
-        uint64_t cand = (j + (uint64_t)w) * b->M;
-        if (cand <= max_m)
-        {
-          *out_m = cand;
-          result = 1;
-        }
-        bsgs_free_cleansed(Q_win, W * sizeof(secp256k1_gej));
-        bsgs_free_cleansed(j_win, W * sizeof(uint64_t));
-        bsgs_free_cleansed(bt1, 2 * W * sizeof(secp256k1_fe));
-        bsgs_free_cleansed(bt2, 2 * W * sizeof(secp256k1_fe));
-        bsgs_solve_wipe(t33, &target_ge, &Qj);
-        return result;
-      }
-      Q_win[w] = Qj;
-      j_win[w] = j + (uint64_t)w;
-      secp256k1_gej_add_ge(&Qj, &Qj, &b->neg_MG_ge);
-      secp256k1_gej_add_ge(&jMGj, &jMGj, &b->MG_ge);
-    }
-    j += (uint64_t)W;
-
-    /* Batch invert W Z-coordinates. */
-    for (size_t w = 0; w < W; w++)
-    {
-      bt1[W + w] = Q_win[w].z;
-      secp256k1_fe_normalize_var(&bt1[W + w]);
-    }
-    fe_batch_invert_tree(bt1, bt2, W);
-
-    /* Lookup phase. */
-    for (size_t w = 0; w < W && !result; w++)
-    {
-      unsigned char qxb[32];
-      gej_xb32_from_zinv(&Q_win[w], &bt2[W + w], qxb);
-
-      uint32_t cands[CUCKOO_K + CUCKOO_STASH_SZ];
-      int nc = map_get_all(&b->baby, qxb, cands);
-      for (int ci = 0; ci < nc && !result; ci++)
-      {
-        uint64_t m1 = j_win[w] * b->M + (uint64_t)cands[ci];
-        uint64_t m2 = j_win[w] * b->M - (uint64_t)cands[ci];
-        if (m1 <= max_m && verify_candidate(ctx, m1, t33))
-        {
-          *out_m = m1;
-          result = 1;
-        }
-        else if (m2 >= 1 && m2 <= max_m && verify_candidate(ctx, m2, t33))
-        {
-          *out_m = m2;
-          result = 1;
-        }
-      }
-      OPENSSL_cleanse(qxb, sizeof(qxb));
-      OPENSSL_cleanse(cands, sizeof(cands));
-    }
-  }
-
-  /* Tail loop — remaining steps that don't fill a full window. */
-  for (; j <= b->J && !result; j++)
-  {
-    if (gej_eq_ge(&jMGj, &target_ge))
-    {
-      uint64_t cand = j * b->M;
-      if (cand <= max_m)
-      {
-        *out_m = cand;
-        result = 1;
-      }
-      break;
-    }
-
-    secp256k1_ge Q_ge;
-    secp256k1_ge_set_gej(&Q_ge, &Qj);
-
-    unsigned char qxb[32];
-    ge_xb32(&Q_ge, qxb);
-
-    uint32_t cands[CUCKOO_K + CUCKOO_STASH_SZ];
-    int nc = map_get_all(&b->baby, qxb, cands);
-    for (int ci = 0; ci < nc && !result; ci++)
-    {
-      uint64_t m1 = j * b->M + (uint64_t)cands[ci];
-      uint64_t m2 = j * b->M - (uint64_t)cands[ci];
-      if (m1 <= max_m && verify_candidate(ctx, m1, t33))
-      {
-        *out_m = m1;
-        result = 1;
-      }
-      else if (m2 >= 1 && m2 <= max_m && verify_candidate(ctx, m2, t33))
-      {
-        *out_m = m2;
-        result = 1;
-      }
-    }
-    OPENSSL_cleanse(qxb, sizeof(qxb));
-    OPENSSL_cleanse(cands, sizeof(cands));
-    OPENSSL_cleanse(&Q_ge, sizeof(Q_ge));
-
-    if (!result)
-    {
-      secp256k1_gej_add_ge(&Qj, &Qj, &b->neg_MG_ge);
-      secp256k1_gej_add_ge(&jMGj, &jMGj, &b->MG_ge);
-    }
-  }
-
-  bsgs_free_cleansed(Q_win, W * sizeof(secp256k1_gej));
-  bsgs_free_cleansed(j_win, W * sizeof(uint64_t));
-  bsgs_free_cleansed(bt1, 2 * W * sizeof(secp256k1_fe));
-  bsgs_free_cleansed(bt2, 2 * W * sizeof(secp256k1_fe));
-  bsgs_solve_wipe(t33, &target_ge, &Qj);
-  return result;
-}
 
 /* =========================================================================
  * Public API — decrypt
