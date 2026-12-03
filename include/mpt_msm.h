@@ -20,8 +20,7 @@ extern "C" {
  *                            variant). Safe for the prover path.
  *
  * The naming is deliberate: the constant-time requirement should be
- * audit-visible at the call site. See cmpt-ct-and-batch.tex
- * (sec:two-profile, sec:msm-options).
+ * audit-visible at the call site.
  */
 
 typedef int (*mpt_msm_callback)(
@@ -46,7 +45,14 @@ typedef int (*mpt_msm_callback)(
  * @param inp_g_sc_be32 Optional 32-byte big-endian scalar to multiply by
  *                     the curve generator G; pass NULL to omit.
  * @param cb           Callback returning the i-th (scalar, point) pair.
- *                     Returning 0 aborts the MSM with failure.
+ *                     Points must be valid SEC1-compressed points (prefix
+ *                     0x02 or 0x03). The all-zero encoding that the output
+ *                     uses for the identity is rejected as input, so a pair
+ *                     whose point is the identity makes the MSM fail.
+ *                     Returning 0 aborts the MSM with failure; the callback
+ *                     may already have been called for earlier indices, the
+ *                     function then returns 0, and the contents of
+ *                     r_sec1_33 are unspecified.
  * @param cbdata       Opaque pointer passed through to cb.
  * @param n            Number of (scalar, point) pairs.
  *

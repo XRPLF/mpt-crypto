@@ -43,6 +43,16 @@ static int test_cb(unsigned char scalar[32], unsigned char point[33],
   return 1;
 }
 
+static int fail_cb(unsigned char scalar[32], unsigned char point[33],
+                   size_t idx, void *data)
+{
+  (void)scalar;
+  (void)point;
+  (void)idx;
+  (void)data;
+  return 0;
+}
+
 /* Reference: r = sum_i s_i * P_i, computed via the public API. */
 static int reference_msm(secp256k1_context const *ctx,
                          unsigned char r_sec1_33[33], test_inputs const *ti)
@@ -227,6 +237,31 @@ int main(void)
     else
     {
       failures += check_equal("G + points", trial, r_msm, r_ref);
+    }
+  }
+
+  {
+    test_inputs ti;
+    unsigned char r[33];
+    for (size_t i = 0; i < N_POINTS; i++)
+    {
+      random_scalar_nonzero_below_n(ti.scalars[i]);
+      if (!generate_random_pubkey(ctx, ti.points[i]))
+      {
+        fprintf(stderr, "pubkey generation failed (invalid-input block)\n");
+        failures++;
+      }
+    }
+    memset(ti.points[N_POINTS / 2], 0, 33);
+    if (mpt_msm_variable_time(ctx, r, NULL, test_cb, &ti, N_POINTS) != 0)
+    {
+      fprintf(stderr, "identity input point was not rejected\n");
+      failures++;
+    }
+    if (mpt_msm_variable_time(ctx, r, NULL, fail_cb, &ti, N_POINTS) != 0)
+    {
+      fprintf(stderr, "failing callback did not abort the MSM\n");
+      failures++;
     }
   }
 

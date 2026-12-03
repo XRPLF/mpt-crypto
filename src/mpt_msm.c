@@ -60,6 +60,10 @@ typedef struct
 /* Adapter: parse SEC1-compressed bytes to internal secp256k1_ge,
  * and parse a 32-byte BE buffer to secp256k1_scalar. */
 
+/* Points at infinity are rejected: only prefixes 0x02/0x03 parse. The
+ * all-zero encoding written by mpt_msm_serialize_point for an identity
+ * result is an output convention and is not accepted as input. */
+
 static int mpt_msm_parse_point(secp256k1_ge *elem,
                                unsigned char const sec1_33[33])
 {
@@ -147,11 +151,15 @@ SECP256K1_API int mpt_msm_variable_time(secp256k1_context const *ctx,
    * is upstream's recommended cap for ecmult_multi_var; in
    * practice, the algorithm dynamically batches if scratch
    * is smaller than n. */
-  size_t scratch_size =
-      secp256k1_strauss_scratch_size(n) + STRAUSS_SCRATCH_OBJECTS * 16;
-  /* Cap the scratch size; the algorithm will batch internally. */
-  if (scratch_size > 100 * 1024 * 1024)
-    scratch_size = 100 * 1024 * 1024;
+  /* Cap the scratch size; the algorithm will batch internally. The
+   * comparisons avoid forming a sum that could wrap around. */
+  size_t const scratch_cap = 100 * 1024 * 1024;
+  size_t const scratch_base = secp256k1_strauss_scratch_size(n);
+  size_t const scratch_extra = STRAUSS_SCRATCH_OBJECTS * 16;
+  size_t scratch_size = scratch_cap;
+  if (scratch_base <= scratch_cap &&
+      scratch_extra <= scratch_cap - scratch_base)
+    scratch_size = scratch_base + scratch_extra;
 
   secp256k1_scratch *scratch =
       secp256k1_scratch_create(&mpt_msm_error_cb, scratch_size);
