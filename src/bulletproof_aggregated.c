@@ -792,10 +792,10 @@ cleanup:
  *
  * This 32-byte digest is included in the Fiat-Shamir transcript T_0 so the
  * challenges (y, z) bind to the exact generator set the prover used.  Per
- * the spec (CMPT appendix.tex, "Fiat-Shamir Challenges", T_0 definition),
- * T_0 includes the fixed BP generators (G, H, G, H); this implementation
- * folds them down to a single 32-byte digest absorbed into T_0 once,
- * giving the same binding at constant per-proof transcript cost.
+ * the protocol specification (Fiat-Shamir challenges section, T_0
+ * definition), T_0 includes the fixed BP generators (G, H, G, H); this
+ * implementation folds them down to a single 32-byte digest absorbed into
+ * T_0 once, giving the same binding at constant per-proof transcript cost.
  *
  * Note: in this implementation the value-commitment base "G" is G_vec[0],
  * so it is implicitly included via the G_vec sweep below.
@@ -1437,7 +1437,7 @@ int secp256k1_bulletproof_prove_agg(
    * transcript per the spec.  N (= BP_VALUE_BITS) and m (= aggregation
    * count) are explicit so the verifier cannot be confused into accepting
    * a proof produced for a different range / aggregation parameter.
-   * (CMPT appendix.tex, "Fiat-Shamir Challenges".)
+   * (See the Fiat-Shamir challenges section of the protocol specification.)
    */
   {
     unsigned char A_ser[kMPT_PUBKEY_SIZE], S_ser[kMPT_PUBKEY_SIZE];
