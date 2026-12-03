@@ -157,7 +157,8 @@ SECP256K1_API int mpt_msm_variable_time(secp256k1_context const *ctx,
   size_t const scratch_base = secp256k1_strauss_scratch_size(n);
   size_t const scratch_extra = STRAUSS_SCRATCH_OBJECTS * 16;
   size_t scratch_size = scratch_cap;
-  if (scratch_base <= scratch_cap && scratch_extra <= scratch_cap - scratch_base)
+  if (scratch_base <= scratch_cap &&
+      scratch_extra <= scratch_cap - scratch_base)
     scratch_size = scratch_base + scratch_extra;
 
   secp256k1_scratch *scratch =
