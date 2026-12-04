@@ -15,11 +15,6 @@
  * default).
  */
 
-/* Must not exceed the window libsecp256k1 was built with, since the
- * precomputed G tables are sized by it. 15 is upstream's default and
- * the conan recipe does not override it. */
-#define ECMULT_WINDOW_SIZE 15
-
 /* Include order matches mpt_scalar.c and bsgs_dlp.c: low-level
  * utilities first. ecmult_impl.h uses identifiers from group_impl.h,
  * so do not let an autoformatter reorder this block. */
@@ -45,6 +40,23 @@
 #pragma clang diagnostic pop
 #endif
 /* clang-format on */
+
+/* The window size is not defined here. private/ecmult.h supplies it
+ * (default 15, used unless the compiler command line overrides it),
+ * and private/precomputed_ecmult.h declares secp256k1_pre_g and
+ * secp256k1_pre_g_128 with ECMULT_TABLE_SIZE(WINDOW_G) entries, where
+ * WINDOW_G is ECMULT_WINDOW_SIZE. The installed package exposes no
+ * macro recording the value the static library itself was built
+ * with, so this cannot be compared against the library directly. The
+ * assertion pins the value checked by hand against the
+ * secp256k1/0.7.1 recipe, which sets no override: a different value
+ * here, through a -D flag or through a changed upstream default on a
+ * version bump, fails the build and calls for re-checking the recipe.
+ * tests/test_mpt_msm.c, which compares against the public API, would
+ * catch a remaining mismatch at run time. */
+_Static_assert(ECMULT_WINDOW_SIZE == 15 && WINDOW_G == 15,
+               "ECMULT_WINDOW_SIZE must match the window libsecp256k1 was "
+               "built with (15 for secp256k1/0.7.1)");
 
 /* Public API. */
 #include "mpt_msm.h"
