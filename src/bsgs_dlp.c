@@ -1174,15 +1174,24 @@ static int bsgs_solve_parallel(const secp256k1_elgamal_bsgs_ctx *b,
   if (!secp256k1_ec_pubkey_serialize(ctx, t33, &t33_len, target_pm,
                                      SECP256K1_EC_COMPRESSED) ||
       t33_len != 33)
+  {
+    OPENSSL_cleanse(t33, sizeof(t33));
     return 0;
+  }
 
   /* j=0: direct baby lookup for Pm = i*G */
   if (bsgs_baby_lookup(b, t33, out_m))
+  {
+    OPENSSL_cleanse(t33, sizeof(t33));
     return 1;
+  }
 
   uint64_t J = b->J;
   if (J <= 1)
+  {
+    OPENSSL_cleanse(t33, sizeof(t33));
     return 0;
+  }
   if ((uint64_t)nthreads > J)
     nthreads = (int)J;
 
@@ -1193,6 +1202,7 @@ static int bsgs_solve_parallel(const secp256k1_elgamal_bsgs_ctx *b,
   {
     free(tids);
     free(args);
+    OPENSSL_cleanse(t33, sizeof(t33));
     return 0;
   }
 
@@ -1203,6 +1213,7 @@ static int bsgs_solve_parallel(const secp256k1_elgamal_bsgs_ctx *b,
   {
     free(tids);
     free(args);
+    OPENSSL_cleanse(t33, sizeof(t33));
     return 0;
   }
 
@@ -1253,9 +1264,13 @@ static int bsgs_solve_parallel(const secp256k1_elgamal_bsgs_ctx *b,
   if (ok)
     *out_m = found_m;
 
+  /* Each args[t] holds a copy of the target. */
   pthread_mutex_destroy(&shared.mu);
   free(tids);
-  free(args);
+  bsgs_free_cleansed(args, (size_t)nthreads * sizeof(bsgs_worker_args));
+  OPENSSL_cleanse(t33, sizeof(t33));
+  OPENSSL_cleanse(&target_ge, sizeof(target_ge));
+  OPENSSL_cleanse(&found_m, sizeof(found_m));
   return ok;
 }
 
@@ -1399,7 +1414,10 @@ int secp256k1_elgamal_decrypt_bsgs_parallel(
   /* 1. Compute S = sk * C1 (constant-time, as in the single-threaded path). */
   secp256k1_pubkey S = *c1;
   if (!mpt_ct_pubkey_tweak_mul(ctx, &S, privkey))
+  {
+    OPENSSL_cleanse(&S, sizeof(S));
     return 0;
+  }
 
   /* 2. Constant-time check for m=0: C2 == S means C2 - S = infinity. */
   unsigned char c2_ser[33], S_ser[33];
@@ -1407,7 +1425,10 @@ int secp256k1_elgamal_decrypt_bsgs_parallel(
   if (!secp256k1_ec_pubkey_serialize(ctx, c2_ser, &ser_len, c2,
                                      SECP256K1_EC_COMPRESSED) ||
       ser_len != 33)
+  {
+    OPENSSL_cleanse(&S, sizeof(S));
     return 0;
+  }
 
   ser_len = 33;
   if (!secp256k1_ec_pubkey_serialize(ctx, S_ser, &ser_len, &S,
@@ -1415,6 +1436,7 @@ int secp256k1_elgamal_decrypt_bsgs_parallel(
       ser_len != 33)
   {
     OPENSSL_cleanse(c2_ser, sizeof(c2_ser));
+    OPENSSL_cleanse(&S, sizeof(S));
     return 0;
   }
 
@@ -1423,6 +1445,7 @@ int secp256k1_elgamal_decrypt_bsgs_parallel(
     *amount = 0;
     OPENSSL_cleanse(c2_ser, sizeof(c2_ser));
     OPENSSL_cleanse(S_ser, sizeof(S_ser));
+    OPENSSL_cleanse(&S, sizeof(S));
     return 1;
   }
 
@@ -1432,12 +1455,23 @@ int secp256k1_elgamal_decrypt_bsgs_parallel(
   /* 3. Compute M = C2 - S = C2 + (-S). */
   secp256k1_pubkey neg_S = S;
   if (!secp256k1_ec_pubkey_negate(ctx, &neg_S))
+  {
+    OPENSSL_cleanse(&S, sizeof(S));
+    OPENSSL_cleanse(&neg_S, sizeof(neg_S));
     return 0;
+  }
 
   secp256k1_pubkey M_target;
   const secp256k1_pubkey *pts[2] = {c2, &neg_S};
   if (!secp256k1_ec_pubkey_combine(ctx, &M_target, pts, 2))
+  {
+    OPENSSL_cleanse(&S, sizeof(S));
+    OPENSSL_cleanse(&neg_S, sizeof(neg_S));
+    OPENSSL_cleanse(&M_target, sizeof(M_target));
     return 0;
+  }
+  OPENSSL_cleanse(&S, sizeof(S));
+  OPENSSL_cleanse(&neg_S, sizeof(neg_S));
 
   /* 4. Solve M = m*G. Search in parallel where pthreads are available;
    * otherwise (e.g. MSVC / Windows) fall back to the single-threaded solver. */
@@ -1453,5 +1487,7 @@ int secp256k1_elgamal_decrypt_bsgs_parallel(
   if (found)
     *amount = recovered;
 
+  OPENSSL_cleanse(&M_target, sizeof(M_target));
+  OPENSSL_cleanse(&recovered, sizeof(recovered));
   return found;
 }
