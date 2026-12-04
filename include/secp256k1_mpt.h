@@ -20,6 +20,9 @@ secp256k1_elgamal_generate_keypair(
 
 /**
  * @brief Encrypts a 64-bit amount using ElGamal.
+ *
+ * A zero amount is accepted and yields C2 = r*Q. A zero blinding factor is
+ * rejected (the function returns 0).
  */
 SECP256K1_API int
 secp256k1_elgamal_encrypt(
@@ -89,6 +92,10 @@ secp256k1_elgamal_decrypt(
 
 /**
  * @brief Homomorphically adds two ElGamal ciphertexts.
+ *
+ * The point at infinity is not representable: the function returns 0 if
+ * either component sum is the identity, so an identity result is reported as
+ * failure.
  */
 SECP256K1_API int
 secp256k1_elgamal_add(
@@ -102,6 +109,10 @@ secp256k1_elgamal_add(
 
 /**
  * @brief Homomorphically subtracts two ElGamal ciphertexts.
+ *
+ * The point at infinity is not representable: the function returns 0 if
+ * either component difference is the identity (for example when a and b share
+ * a component), so an identity result is reported as failure.
  */
 SECP256K1_API int
 secp256k1_elgamal_subtract(
@@ -146,8 +157,10 @@ generate_canonical_encrypted_zero(
  *
  * @param[in]   ctx             A pointer to the context.
  * @param[out]  commitment_C    The resulting commitment point C.
- * @param[in]   value           The secret amount v (uint64_t).
- * @param[in]   blinding_factor The secret randomness r (32 bytes).
+ * @param[in]   value           The secret amount v (uint64_t). A zero value is
+ *                              accepted and gives C = r*H.
+ * @param[in]   blinding_factor The secret randomness r (32 bytes). A zero
+ *                              blinding factor is rejected (returns 0).
  * @param[in]   h_generator     The Pedersen blinding generator H, as returned
  *                              by secp256k1_mpt_get_h_generator(). This MUST
  *                              be the standardized nothing-up-my-sleeve H
@@ -218,6 +231,8 @@ secp256k1_mpt_pok_sk_prove(
     unsigned char const* sk,
     unsigned char const* context_id);
 
+/** Verifies the proof of knowledge of a secret key. A proof whose e or s
+ *  scalar is zero is rejected as malformed (returns 0). */
 SECP256K1_API int
 secp256k1_mpt_pok_sk_verify(
     secp256k1_context const* ctx,
@@ -227,7 +242,8 @@ secp256k1_mpt_pok_sk_verify(
 
 /**
  * Compute a Pedersen Commitment: PC = m*G + rho*H
- * Returns 1 on success, 0 on failure.
+ * Returns 1 on success, 0 on failure. A zero amount is accepted and gives
+ * PC = rho*H. A zero blinding factor rho is rejected (returns 0).
  */
 int
 secp256k1_mpt_pedersen_commit(
@@ -343,7 +359,9 @@ secp256k1_compact_standard_prove(
 /**
  * @brief Verify a compact AND-composed sigma proof for standard EC-ElGamal.
  *
- * Returns 1 if the proof is valid, 0 otherwise.
+ * Returns 1 if the proof is valid, 0 otherwise. A proof in which any of the
+ * six response scalars (including the challenge) is zero is rejected as
+ * malformed.
  */
 SECP256K1_API int
 secp256k1_compact_standard_verify(
@@ -389,6 +407,10 @@ secp256k1_compact_clawback_prove(
     secp256k1_pubkey const* C2,
     unsigned char const* context_id);
 
+/**
+ * Verifies the clawback proof. A proof whose challenge e or response z_sk is
+ * zero is rejected as malformed (returns 0).
+ */
 SECP256K1_API int
 secp256k1_compact_clawback_verify(
     secp256k1_context const* ctx,
@@ -426,6 +448,10 @@ secp256k1_compact_clawback_verify(
 
 #define SECP256K1_COMPACT_CONVERTBACK_PROOF_SIZE 128
 
+/**
+ * Proves the ConvertBack relation. A zero sk_A or zero rho is rejected
+ * (returns 0).
+ */
 SECP256K1_API int
 secp256k1_compact_convertback_prove(
     secp256k1_context const* ctx,
@@ -439,6 +465,10 @@ secp256k1_compact_convertback_prove(
     secp256k1_pubkey const* PC_b,
     unsigned char const* context_id);
 
+/**
+ * Verifies the ConvertBack proof. A proof whose challenge e or any of the
+ * responses z_b, z_sk, z_rho is zero is rejected as malformed (returns 0).
+ */
 SECP256K1_API int
 secp256k1_compact_convertback_verify(
     secp256k1_context const* ctx,
