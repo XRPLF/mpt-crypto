@@ -53,10 +53,18 @@
  * here, through a -D flag or through a changed upstream default on a
  * version bump, fails the build and calls for re-checking the recipe.
  * tests/test_mpt_msm.c, which compares against the public API, would
- * catch a remaining mismatch at run time. */
+ * catch a remaining mismatch at run time.
+ *
+ * Gated on a C11 or GNU-compatible compiler: MSVC's C mode does not
+ * recognise the _Static_assert keyword (same gate as in bsgs_dlp.c).
+ * The window size is the same on every platform, so the clang/gcc CI
+ * builds enforce the check for every target and MSVC skips it. */
+#if (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L) ||              \
+    defined(__GNUC__)
 _Static_assert(ECMULT_WINDOW_SIZE == 15 && WINDOW_G == 15,
                "ECMULT_WINDOW_SIZE must match the window libsecp256k1 was "
                "built with (15 for secp256k1/0.7.1)");
+#endif
 
 /* Public API. */
 #include "mpt_msm.h"
