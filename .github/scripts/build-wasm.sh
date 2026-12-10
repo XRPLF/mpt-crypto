@@ -41,7 +41,7 @@ lock_version() {
     sed -nE "s|.*\"$1/([0-9][^#\"]*)#.*|\1|p" "${CONAN_LOCK}" | head -n1
 }
 
-# secp256k1's git tag is "v0.7.1"; conan.lock stores "0.7.1", so prefix "v".
+# secp256k1's git tag is "v0.8.0"; conan.lock stores "0.8.0", so prefix "v".
 SECP256K1_VERSION="v$(lock_version secp256k1)"
 OPENSSL_VERSION="$(lock_version openssl)"
 
@@ -53,7 +53,7 @@ fi
 # Integrity pins for the directly-fetched sources. This WASM path fetches deps
 # outside Conan (git tag / release tarball), so verify them the way Conan does
 # from conan.lock. Update these together with the versions above.
-SECP256K1_COMMIT="1a53f4961f337b4d166c25fce72ef0dc88806618"                       # tag v0.7.1
+SECP256K1_COMMIT="6e2c8bc4ecdc6e71dbe7a368f360d8d453ce435d"                       # tag v0.8.0
 OPENSSL_SHA256="a2157c2830efdec3788939b00c9b0638306d3f0bbb76dc4832ee503bb397df98" # openssl-3.6.5.tar.gz
 
 # Portable sha256 (Linux coreutils sha256sum; macOS shasum).
