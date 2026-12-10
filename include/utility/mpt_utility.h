@@ -866,9 +866,11 @@ mpt_verify_recover_balance_proof(
  * @brief Helper function to substract a transparent amount from a hidden commitment.
  *
  * @param commitment_in  [in] The 33-byte starting Pedersen commitment.
- * @param amount         [in] The integer amount to subtract.
+ * @param amount         [in] The integer amount to subtract. A zero amount is
+ *                            accepted and returns the input commitment unchanged.
  * @param commitment_out [out] The resulting 33-byte remainder commitment.
- * @return 0 on success, -1 on failure.
+ * @return 0 on success, -1 on failure. A remainder equal to the point at infinity
+ *         is not representable and returns -1.
  */
 int
 mpt_compute_convert_back_remainder(
@@ -903,7 +905,9 @@ mpt_verify_aggregated_bulletproof(
  * @param amount_commitment  [in] Pedersen commitment to the transfer amount.
  * @param balance_commitment [in] Pedersen commitment to the sender's total balance.
  * @param context_hash       [in] 32-byte transaction context hash.
- * @return 0 on success, -1 on failure.
+ * @return 0 on success, -1 on failure. If the remainder commitment
+ *         (balance minus amount) is the point at infinity, it is not
+ *         representable and the function returns -1.
  */
 int
 mpt_verify_send_range_proof(
