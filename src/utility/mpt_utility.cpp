@@ -3,9 +3,13 @@
 #include <openssl/rand.h>
 #include <utility/mpt_utility.h>
 
+#include <bsgs_dlp.h>
 #include <secp256k1_mpt.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 // Platform endianness support for serialization
@@ -48,6 +52,25 @@ struct CleanseGuard
     CleanseGuard(CleanseGuard const&) = delete;
     CleanseGuard&
     operator=(CleanseGuard const&) = delete;
+};
+
+/**
+ * @internal
+ * A cached BSGS context and the (bits_total, l1) it was built for. Its mutex
+ * guards the other members and serializes searches on the context, since the
+ * BSGS solver documents single-threaded use.
+ */
+struct BsgsContextSlot
+{
+    std::mutex mutex;
+    secp256k1_elgamal_bsgs_ctx* ctx = nullptr;
+    int bits_total = 0;
+    int l1 = 0;
+
+    ~BsgsContextSlot()
+    {
+        secp256k1_elgamal_bsgs_ctx_destroy(ctx);
+    }
 };
 }  // namespace
 
@@ -442,6 +465,79 @@ mpt_get_clawback_context_hash(
 }
 
 int
+mpt_get_mirror_update_context_hash(
+    account_id acc,
+    mpt_issuance_id iss,
+    uint32_t seq,
+    account_id counterparty,
+    uint32_t ver,
+    uint8_t out_hash[kMPT_HALF_SHA_SIZE])
+{
+    if (!out_hash)
+        return -1;
+
+    uint8_t buf[kMPT_ZKP_CONTEXT_HASH_SIZE];
+    Serializer s(buf, kMPT_ZKP_CONTEXT_HASH_SIZE);
+
+    mpt_add_common_zkp_fields(s, kCONFIDENTIAL_MPT_MIRROR_UPDATE, acc, iss, seq);
+    s.addRaw(counterparty.bytes, sizeof(counterparty.bytes));
+    s.add32(ver);
+
+    if (!s.isValid())
+        return -1;
+
+    return sha512_half(buf, s.offset, out_hash);
+}
+
+int
+mpt_get_holder_key_update_context_hash(
+    account_id acc,
+    mpt_issuance_id iss,
+    uint32_t seq,
+    uint32_t ver,
+    uint8_t out_hash[kMPT_HALF_SHA_SIZE])
+{
+    if (!out_hash)
+        return -1;
+
+    uint8_t buf[kMPT_ZKP_CONTEXT_HASH_SIZE];
+    Serializer s(buf, kMPT_ZKP_CONTEXT_HASH_SIZE);
+
+    mpt_add_common_zkp_fields(s, kCONFIDENTIAL_MPT_HOLDER_KEY_UPDATE, acc, iss, seq);
+    s.addRaw(acc.bytes, sizeof(acc.bytes));
+    s.add32(ver);
+
+    if (!s.isValid())
+        return -1;
+
+    return sha512_half(buf, s.offset, out_hash);
+}
+
+int
+mpt_get_recover_balance_context_hash(
+    account_id acc,
+    mpt_issuance_id iss,
+    uint32_t seq,
+    account_id holder,
+    uint8_t out_hash[kMPT_HALF_SHA_SIZE])
+{
+    if (!out_hash)
+        return -1;
+
+    uint8_t buf[kMPT_ZKP_CONTEXT_HASH_SIZE];
+    Serializer s(buf, kMPT_ZKP_CONTEXT_HASH_SIZE);
+
+    mpt_add_common_zkp_fields(s, kCONFIDENTIAL_MPT_RECOVER_BALANCE, acc, iss, seq);
+    s.addRaw(holder.bytes, sizeof(holder.bytes));
+    s.add32(0);
+
+    if (!s.isValid())
+        return -1;
+
+    return sha512_half(buf, s.offset, out_hash);
+}
+
+int
 mpt_generate_keypair(uint8_t* out_privkey, uint8_t* out_pubkey)
 {
     if (!out_privkey || !out_pubkey)
@@ -509,18 +605,126 @@ mpt_encrypt_amount(
     return 0;
 }
 
-int
-mpt_decrypt_amount(
+bool
+mpt_public_amount_is_valid(uint64_t amount)
+{
+    return amount <= static_cast<uint64_t>(INT64_MAX);
+}
+
+/**
+ * @internal
+ * Smallest search width, in bits, of a BSGS table built for
+ * mpt_decrypt_amount_with_bits_total. Smaller widths share this table.
+ */
+static constexpr int kMPT_BSGS_MIN_BITS = 24;
+
+/**
+ * @internal
+ * Largest search width accepted by mpt_decrypt_amount_with_bits_total. MPT amounts
+ * never exceed 2^63 - 1.
+ */
+static constexpr int kMPT_BSGS_MAX_BITS = 63;
+
+/**
+ * @internal
+ * Largest baby-step width chosen automatically, bounding the table at about
+ * 2^26 entries (~512 MB). Wider searches take more giant steps instead of a
+ * larger table.
+ */
+static constexpr int kMPT_BSGS_MAX_L1 = 27;
+
+/**
+ * @internal
+ * Largest baby-step width accepted by secp256k1_elgamal_bsgs_ctx_create, and so
+ * by mpt_decrypt_amount_with_l1_bits_total.
+ */
+static constexpr int kMPT_BSGS_L1_LIMIT = 32;
+
+/**
+ * @internal
+ * Baby-step width chosen automatically for a search width: bits_total / 2 + 2,
+ * capped at kMPT_BSGS_MAX_L1, which gives MPT_BSGS_DEFAULT_L1 at the default
+ * width.
+ */
+static int
+mpt_bsgs_auto_l1(int bits_total)
+{
+    return std::min(bits_total / 2 + 2, kMPT_BSGS_MAX_L1);
+}
+
+/**
+ * @internal
+ * Returns the cache slot for (bits_total, l1).
+ *
+ * At most two tables are kept, so memory stays bounded however many widths
+ * callers use. The default (MPT_BSGS_DEFAULT_BITS_TOTAL, MPT_BSGS_DEFAULT_L1)
+ * table has its own slot and is kept for the life of the process. Every other
+ * combination shares a second slot whose table is replaced when a different
+ * combination is requested, so switching between non-default combinations
+ * rebuilds it. Each slot has its own mutex, so a long search in one slot does
+ * not block decryption in the other.
+ */
+static BsgsContextSlot&
+mpt_bsgs_slot(int bits_total, int l1)
+{
+    static BsgsContextSlot default_slot;
+    static BsgsContextSlot other_slot;
+
+    bool const is_default = bits_total == MPT_BSGS_DEFAULT_BITS_TOTAL && l1 == MPT_BSGS_DEFAULT_L1;
+    return is_default ? default_slot : other_slot;
+}
+
+/**
+ * @internal
+ * Returns the slot's BSGS context covering [0, 2^bits_total) with baby-step
+ * width l1, building it, or replacing a context built for a different
+ * combination, as needed. bits_total must be in [1, kMPT_BSGS_MAX_BITS] and l1
+ * in [1, kMPT_BSGS_L1_LIMIT].
+ *
+ * The caller must hold slot.mutex while using the returned context, since a
+ * later call may replace it.
+ */
+static secp256k1_elgamal_bsgs_ctx const*
+mpt_bsgs_slot_context(BsgsContextSlot& slot, int bits_total, int l1)
+{
+    if (slot.ctx && (slot.bits_total != bits_total || slot.l1 != l1))
+    {
+        // Free the previous table before building the next one, so the two never
+        // coexist in memory.
+        secp256k1_elgamal_bsgs_ctx_destroy(slot.ctx);
+        slot.ctx = nullptr;
+    }
+
+    if (!slot.ctx)
+    {
+        // The table is built in memory on first use and reused until
+        // replaced.
+        if (secp256k1_context const* secp_ctx = mpt_secp256k1_context())
+        {
+            slot.ctx = secp256k1_elgamal_bsgs_ctx_create(secp_ctx, bits_total, l1, nullptr);
+            slot.bits_total = bits_total;
+            slot.l1 = l1;
+        }
+    }
+
+    return slot.ctx;
+}
+
+/**
+ * @internal
+ * Decrypts an amount in [0, 2^bits_total) with the shared BSGS context for
+ * that width and l1.
+ */
+static int
+mpt_internal_decrypt_bsgs(
     uint8_t const in_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
     uint8_t const privkey[kMPT_PRIVKEY_SIZE],
-    uint64_t* out_amount,
-    uint64_t range_low,
-    uint64_t range_high)
+    int bits_total,
+    int l1,
+    uint64_t* out_amount)
 {
     if (!in_ciphertext || !privkey || !out_amount)
         return -1;
-    if (range_low > range_high || range_high == UINT64_MAX)
-        return -2;
 
     secp256k1_context const* ctx = mpt_secp256k1_context();
     if (!ctx)
@@ -530,10 +734,77 @@ mpt_decrypt_amount(
     if (!mpt_make_ec_pair(in_ciphertext, &c1, &c2))
         return -1;
 
-    if (secp256k1_elgamal_decrypt(ctx, out_amount, &c1, &c2, privkey, range_low, range_high) != 1)
+    // Reject an invalid key before taking the lock.
+    if (secp256k1_ec_seckey_verify(ctx, privkey) != 1)
+        return -1;
+
+    // Only the slot for this combination is locked, so a long search in the
+    // other slot does not block this decryption.
+    BsgsContextSlot& slot = mpt_bsgs_slot(bits_total, l1);
+    std::lock_guard<std::mutex> const lock(slot.mutex);
+
+    secp256k1_elgamal_bsgs_ctx const* bsgs_ctx = mpt_bsgs_slot_context(slot, bits_total, l1);
+    if (!bsgs_ctx)
+        return -1;
+
+    if (secp256k1_elgamal_decrypt_bsgs(
+            ctx, bsgs_ctx, out_amount, &c1, &c2, privkey, MPT_BSGS_DEFAULT_WINDOW) != 1)
         return -1;
 
     return 0;
+}
+
+int
+mpt_decrypt_amount(
+    uint8_t const in_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    uint8_t const privkey[kMPT_PRIVKEY_SIZE],
+    uint64_t* out_amount)
+{
+    return mpt_internal_decrypt_bsgs(
+        in_ciphertext, privkey, MPT_BSGS_DEFAULT_BITS_TOTAL, MPT_BSGS_DEFAULT_L1, out_amount);
+}
+
+int
+mpt_decrypt_amount_with_bits_total(
+    uint8_t const in_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    uint8_t const privkey[kMPT_PRIVKEY_SIZE],
+    int bits_total,
+    uint64_t* out_amount)
+{
+    if (bits_total < 1 || bits_total > kMPT_BSGS_MAX_BITS)
+        return -2;
+    if (!out_amount)
+        return -1;
+
+    // Narrow widths share the smallest table; the range check below keeps the
+    // result within the requested width.
+    int const table_bits = std::max(bits_total, kMPT_BSGS_MIN_BITS);
+    uint64_t amount = 0;
+    if (mpt_internal_decrypt_bsgs(
+            in_ciphertext, privkey, table_bits, mpt_bsgs_auto_l1(table_bits), &amount) != 0)
+        return -1;
+
+    if (bits_total < kMPT_BSGS_MIN_BITS && amount >= (1ULL << bits_total))
+        return -1;
+
+    *out_amount = amount;
+    return 0;
+}
+
+int
+mpt_decrypt_amount_with_l1_bits_total(
+    uint8_t const in_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    uint8_t const privkey[kMPT_PRIVKEY_SIZE],
+    int bits_total,
+    int l1,
+    uint64_t* out_amount)
+{
+    if (bits_total < 1 || bits_total > kMPT_BSGS_MAX_BITS)
+        return -2;
+    if (l1 < 1 || l1 > kMPT_BSGS_L1_LIMIT || l1 >= bits_total)
+        return -2;
+
+    return mpt_internal_decrypt_bsgs(in_ciphertext, privkey, bits_total, l1, out_amount);
 }
 
 static int
@@ -557,6 +828,72 @@ mpt_internal_verify_single(
         return -1;
 
     return 0;
+}
+
+// Parsed public key and ciphertext of a mirror update target.
+struct mpt_mirror_target
+{
+    secp256k1_pubkey pk;
+    secp256k1_pubkey c1;
+    secp256k1_pubkey c2;
+};
+
+// Parsed inputs shared by every mirror update proof: the anchor key and ciphertext, and the
+// targets that are present.
+struct mpt_mirror_update_statement
+{
+    secp256k1_pubkey pk;
+    secp256k1_pubkey a1;
+    secp256k1_pubkey a2;
+    mpt_mirror_target issuer;
+    mpt_mirror_target auditor;
+};
+
+static bool
+mpt_internal_parse_mirror_update(
+    secp256k1_context const* ctx,
+    uint8_t const pub[kMPT_PUBKEY_SIZE],
+    uint8_t const anchor_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    mpt_confidential_participant const* issuer,
+    mpt_confidential_participant const* auditor,
+    mpt_mirror_update_statement* out)
+{
+    // A mirror update needs at least one target. When it has both, they are encrypted with one
+    // randomness value, so their first components must be identical.
+    if (!issuer && !auditor)
+        return false;
+
+    if (issuer && auditor &&
+        !std::equal(
+            issuer->ciphertext, issuer->ciphertext + kMPT_ELGAMAL_CIPHER_SIZE, auditor->ciphertext))
+        return false;
+
+    if (secp256k1_ec_pubkey_parse(ctx, &out->pk, pub, kMPT_PUBKEY_SIZE) != 1)
+        return false;
+
+    if (!mpt_make_ec_pair(anchor_ciphertext, &out->a1, &out->a2))
+        return false;
+
+    if (issuer)
+    {
+        if (secp256k1_ec_pubkey_parse(ctx, &out->issuer.pk, issuer->pubkey, kMPT_PUBKEY_SIZE) != 1)
+            return false;
+
+        if (!mpt_make_ec_pair(issuer->ciphertext, &out->issuer.c1, &out->issuer.c2))
+            return false;
+    }
+
+    if (auditor)
+    {
+        if (secp256k1_ec_pubkey_parse(ctx, &out->auditor.pk, auditor->pubkey, kMPT_PUBKEY_SIZE) !=
+            1)
+            return false;
+
+        if (!mpt_make_ec_pair(auditor->ciphertext, &out->auditor.c1, &out->auditor.c2))
+            return false;
+    }
+
+    return true;
 }
 
 int
@@ -848,6 +1185,311 @@ mpt_get_clawback_proof(
 
     if (secp256k1_compact_clawback_prove(
             ctx, out_proof, amount, priv, &pk, &c1, &c2, context_hash) != 1)
+    {
+        return -1;
+    }
+
+    return 0;
+}
+
+int
+mpt_get_issuer_mirror_update_proof(
+    uint8_t const priv[kMPT_PRIVKEY_SIZE],
+    uint8_t const issuer_pub[kMPT_PUBKEY_SIZE],
+    uint8_t const issuer_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    uint64_t balance,
+    uint8_t const blinding_factor[kMPT_BLINDING_FACTOR_SIZE],
+    mpt_confidential_participant const* issuer,
+    mpt_confidential_participant const* auditor,
+    uint8_t const context_hash[kMPT_HALF_SHA_SIZE],
+    uint8_t out_proof[SECP256K1_ROTATE_REENCRYPT_PROOF_SIZE])
+{
+    if (!priv || !issuer_pub || !issuer_ciphertext || !blinding_factor || !context_hash ||
+        !out_proof)
+        return -1;
+
+    secp256k1_context const* ctx = mpt_secp256k1_context();
+    if (!ctx)
+        return -1;
+
+    mpt_mirror_update_statement s{};
+    if (!mpt_internal_parse_mirror_update(ctx, issuer_pub, issuer_ciphertext, issuer, auditor, &s))
+        return -1;
+
+    int ok = 0;
+    if (issuer && auditor)
+    {
+        ok = secp256k1_rotate_mirror_both_issuer_prove(
+            ctx,
+            out_proof,
+            balance,
+            priv,
+            blinding_factor,
+            &s.pk,
+            &s.a1,
+            &s.a2,
+            &s.issuer.pk,
+            &s.auditor.pk,
+            &s.issuer.c1,
+            &s.issuer.c2,
+            &s.auditor.c1,
+            &s.auditor.c2,
+            context_hash);
+    }
+    else if (issuer)
+    {
+        ok = secp256k1_rotate_mirror_issuer_prove(
+            ctx,
+            out_proof,
+            balance,
+            priv,
+            blinding_factor,
+            &s.pk,
+            &s.a1,
+            &s.a2,
+            &s.issuer.pk,
+            &s.issuer.c1,
+            &s.issuer.c2,
+            context_hash);
+    }
+    else
+    {
+        ok = secp256k1_rotate_mirror_auditor_prove(
+            ctx,
+            out_proof,
+            balance,
+            priv,
+            blinding_factor,
+            &s.pk,
+            &s.a1,
+            &s.a2,
+            &s.auditor.pk,
+            &s.auditor.c1,
+            &s.auditor.c2,
+            context_hash);
+    }
+
+    return ok == 1 ? 0 : -1;
+}
+
+int
+mpt_get_holder_mirror_update_proof(
+    uint8_t const priv[kMPT_PRIVKEY_SIZE],
+    uint8_t const holder_pub[kMPT_PUBKEY_SIZE],
+    uint8_t const spending_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    uint64_t balance,
+    uint8_t const blinding_factor[kMPT_BLINDING_FACTOR_SIZE],
+    mpt_confidential_participant const* issuer,
+    mpt_confidential_participant const* auditor,
+    uint8_t const context_hash[kMPT_HALF_SHA_SIZE],
+    uint8_t out_proof[SECP256K1_ROTATE_REENCRYPT_PROOF_SIZE])
+{
+    if (!priv || !holder_pub || !spending_ciphertext || !blinding_factor || !context_hash ||
+        !out_proof)
+        return -1;
+
+    secp256k1_context const* ctx = mpt_secp256k1_context();
+    if (!ctx)
+        return -1;
+
+    mpt_mirror_update_statement s{};
+    if (!mpt_internal_parse_mirror_update(
+            ctx, holder_pub, spending_ciphertext, issuer, auditor, &s))
+        return -1;
+
+    int ok = 0;
+    if (issuer && auditor)
+    {
+        ok = secp256k1_rotate_mirror_both_holder_prove(
+            ctx,
+            out_proof,
+            balance,
+            priv,
+            blinding_factor,
+            &s.pk,
+            &s.a1,
+            &s.a2,
+            &s.issuer.pk,
+            &s.auditor.pk,
+            &s.issuer.c1,
+            &s.issuer.c2,
+            &s.auditor.c1,
+            &s.auditor.c2,
+            context_hash);
+    }
+    else if (issuer)
+    {
+        ok = secp256k1_rotate_mirror_holder_prove(
+            ctx,
+            out_proof,
+            balance,
+            priv,
+            blinding_factor,
+            &s.pk,
+            &s.a1,
+            &s.a2,
+            &s.issuer.pk,
+            &s.issuer.c1,
+            &s.issuer.c2,
+            context_hash);
+    }
+    else
+    {
+        ok = secp256k1_rotate_mirror_holder_auditor_prove(
+            ctx,
+            out_proof,
+            balance,
+            priv,
+            blinding_factor,
+            &s.pk,
+            &s.a1,
+            &s.a2,
+            &s.auditor.pk,
+            &s.auditor.c1,
+            &s.auditor.c2,
+            context_hash);
+    }
+
+    return ok == 1 ? 0 : -1;
+}
+
+int
+mpt_get_holder_key_rotation_proof(
+    uint8_t const priv[kMPT_PRIVKEY_SIZE],
+    uint8_t const pub[kMPT_PUBKEY_SIZE],
+    uint8_t const new_priv[kMPT_PRIVKEY_SIZE],
+    uint8_t const new_pub[kMPT_PUBKEY_SIZE],
+    mpt_balance_reencryption const* spending,
+    mpt_balance_reencryption const* inbox,
+    uint8_t const context_hash[kMPT_HALF_SHA_SIZE],
+    uint8_t out_proof[SECP256K1_ROTATE_HOLDER_ROTATE_PROOF_SIZE])
+{
+    if (!priv || !pub || !new_priv || !new_pub || !spending || !inbox || !context_hash ||
+        !out_proof)
+        return -1;
+
+    // Both new ciphertexts are under the same new key, so sharing their randomness would reveal
+    // the difference between the spending and inbox balances.
+    if (std::equal(
+            spending->blinding_factor,
+            spending->blinding_factor + kMPT_BLINDING_FACTOR_SIZE,
+            inbox->blinding_factor))
+        return -1;
+
+    secp256k1_context const* ctx = mpt_secp256k1_context();
+    if (!ctx)
+        return -1;
+
+    secp256k1_pubkey pk, pk_new;
+    if (secp256k1_ec_pubkey_parse(ctx, &pk, pub, kMPT_PUBKEY_SIZE) != 1)
+        return -1;
+
+    if (secp256k1_ec_pubkey_parse(ctx, &pk_new, new_pub, kMPT_PUBKEY_SIZE) != 1)
+        return -1;
+
+    secp256k1_pubkey s1, s2, s1_new, s2_new, i1, i2, i1_new, i2_new;
+    if (!mpt_make_ec_pair(spending->ciphertext, &s1, &s2) ||
+        !mpt_make_ec_pair(spending->new_ciphertext, &s1_new, &s2_new) ||
+        !mpt_make_ec_pair(inbox->ciphertext, &i1, &i2) ||
+        !mpt_make_ec_pair(inbox->new_ciphertext, &i1_new, &i2_new))
+        return -1;
+
+    if (secp256k1_rotate_holder_rotate_prove(
+            ctx,
+            out_proof,
+            spending->amount,
+            inbox->amount,
+            priv,
+            spending->blinding_factor,
+            new_priv,
+            inbox->blinding_factor,
+            &pk,
+            &pk_new,
+            &s1,
+            &s2,
+            &s1_new,
+            &s2_new,
+            &i1,
+            &i2,
+            &i1_new,
+            &i2_new,
+            context_hash) != 1)
+    {
+        return -1;
+    }
+
+    return 0;
+}
+
+int
+mpt_get_holder_key_recovery_proof(
+    uint8_t const pubkey[kMPT_PUBKEY_SIZE],
+    uint8_t const privkey[kMPT_PRIVKEY_SIZE],
+    uint8_t const context_hash[kMPT_HALF_SHA_SIZE],
+    uint8_t out_proof[SECP256K1_ROTATE_RECOVERY_KEY_PROOF_SIZE])
+{
+    if (!pubkey || !privkey || !context_hash || !out_proof)
+        return -1;
+
+    secp256k1_context const* ctx = mpt_secp256k1_context();
+    if (!ctx)
+        return -1;
+
+    secp256k1_pubkey pk;
+    if (secp256k1_ec_pubkey_parse(ctx, &pk, pubkey, kMPT_PUBKEY_SIZE) != 1)
+        return -1;
+
+    if (secp256k1_rotate_recovery_key_prove(ctx, out_proof, privkey, &pk, context_hash) != 1)
+        return -1;
+
+    return 0;
+}
+
+int
+mpt_get_recover_balance_proof(
+    uint8_t const priv[kMPT_PRIVKEY_SIZE],
+    uint8_t const pub[kMPT_PUBKEY_SIZE],
+    uint64_t balance,
+    uint8_t const issuer_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    uint8_t const recovery_pubkey[kMPT_PUBKEY_SIZE],
+    uint8_t const new_spending_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    uint8_t const blinding_factor[kMPT_BLINDING_FACTOR_SIZE],
+    uint8_t const context_hash[kMPT_HALF_SHA_SIZE],
+    uint8_t out_proof[SECP256K1_ROTATE_REENCRYPT_PROOF_SIZE])
+{
+    if (!priv || !pub || !issuer_ciphertext || !recovery_pubkey || !new_spending_ciphertext ||
+        !blinding_factor || !context_hash || !out_proof)
+        return -1;
+
+    secp256k1_context const* ctx = mpt_secp256k1_context();
+    if (!ctx)
+        return -1;
+
+    secp256k1_pubkey pk, pk_recovery;
+    if (secp256k1_ec_pubkey_parse(ctx, &pk, pub, kMPT_PUBKEY_SIZE) != 1)
+        return -1;
+
+    if (secp256k1_ec_pubkey_parse(ctx, &pk_recovery, recovery_pubkey, kMPT_PUBKEY_SIZE) != 1)
+        return -1;
+
+    secp256k1_pubkey e1, e2, s1_new, s2_new;
+    if (!mpt_make_ec_pair(issuer_ciphertext, &e1, &e2) ||
+        !mpt_make_ec_pair(new_spending_ciphertext, &s1_new, &s2_new))
+        return -1;
+
+    if (secp256k1_rotate_recover_balance_prove(
+            ctx,
+            out_proof,
+            balance,
+            priv,
+            blinding_factor,
+            &pk,
+            &e1,
+            &e2,
+            &pk_recovery,
+            &s1_new,
+            &s2_new,
+            context_hash) != 1)
     {
         return -1;
     }
@@ -1230,5 +1872,255 @@ mpt_verify_clawback_proof(
         valid = false;
 
     return valid ? 0 : -1;
+}
+
+int
+mpt_verify_issuer_mirror_update_proof(
+    uint8_t const proof[SECP256K1_ROTATE_REENCRYPT_PROOF_SIZE],
+    uint8_t const issuer_pub[kMPT_PUBKEY_SIZE],
+    uint8_t const issuer_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    mpt_confidential_participant const* issuer,
+    mpt_confidential_participant const* auditor,
+    uint8_t const context_hash[kMPT_HALF_SHA_SIZE])
+{
+    if (!proof || !issuer_pub || !issuer_ciphertext || !context_hash)
+        return -1;
+
+    secp256k1_context const* ctx = mpt_secp256k1_context();
+    if (!ctx)
+        return -1;
+
+    mpt_mirror_update_statement s{};
+    if (!mpt_internal_parse_mirror_update(ctx, issuer_pub, issuer_ciphertext, issuer, auditor, &s))
+        return -1;
+
+    int ok = 0;
+    if (issuer && auditor)
+    {
+        ok = secp256k1_rotate_mirror_both_issuer_verify(
+            ctx,
+            proof,
+            &s.pk,
+            &s.a1,
+            &s.a2,
+            &s.issuer.pk,
+            &s.auditor.pk,
+            &s.issuer.c1,
+            &s.issuer.c2,
+            &s.auditor.c1,
+            &s.auditor.c2,
+            context_hash);
+    }
+    else if (issuer)
+    {
+        ok = secp256k1_rotate_mirror_issuer_verify(
+            ctx,
+            proof,
+            &s.pk,
+            &s.a1,
+            &s.a2,
+            &s.issuer.pk,
+            &s.issuer.c1,
+            &s.issuer.c2,
+            context_hash);
+    }
+    else
+    {
+        ok = secp256k1_rotate_mirror_auditor_verify(
+            ctx,
+            proof,
+            &s.pk,
+            &s.a1,
+            &s.a2,
+            &s.auditor.pk,
+            &s.auditor.c1,
+            &s.auditor.c2,
+            context_hash);
+    }
+
+    return ok == 1 ? 0 : -1;
+}
+
+int
+mpt_verify_holder_mirror_update_proof(
+    uint8_t const proof[SECP256K1_ROTATE_REENCRYPT_PROOF_SIZE],
+    uint8_t const holder_pub[kMPT_PUBKEY_SIZE],
+    uint8_t const spending_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    mpt_confidential_participant const* issuer,
+    mpt_confidential_participant const* auditor,
+    uint8_t const context_hash[kMPT_HALF_SHA_SIZE])
+{
+    if (!proof || !holder_pub || !spending_ciphertext || !context_hash)
+        return -1;
+
+    secp256k1_context const* ctx = mpt_secp256k1_context();
+    if (!ctx)
+        return -1;
+
+    mpt_mirror_update_statement s{};
+    if (!mpt_internal_parse_mirror_update(
+            ctx, holder_pub, spending_ciphertext, issuer, auditor, &s))
+        return -1;
+
+    int ok = 0;
+    if (issuer && auditor)
+    {
+        ok = secp256k1_rotate_mirror_both_holder_verify(
+            ctx,
+            proof,
+            &s.pk,
+            &s.a1,
+            &s.a2,
+            &s.issuer.pk,
+            &s.auditor.pk,
+            &s.issuer.c1,
+            &s.issuer.c2,
+            &s.auditor.c1,
+            &s.auditor.c2,
+            context_hash);
+    }
+    else if (issuer)
+    {
+        ok = secp256k1_rotate_mirror_holder_verify(
+            ctx,
+            proof,
+            &s.pk,
+            &s.a1,
+            &s.a2,
+            &s.issuer.pk,
+            &s.issuer.c1,
+            &s.issuer.c2,
+            context_hash);
+    }
+    else
+    {
+        ok = secp256k1_rotate_mirror_holder_auditor_verify(
+            ctx,
+            proof,
+            &s.pk,
+            &s.a1,
+            &s.a2,
+            &s.auditor.pk,
+            &s.auditor.c1,
+            &s.auditor.c2,
+            context_hash);
+    }
+
+    return ok == 1 ? 0 : -1;
+}
+
+int
+mpt_verify_holder_key_rotation_proof(
+    uint8_t const proof[SECP256K1_ROTATE_HOLDER_ROTATE_PROOF_SIZE],
+    uint8_t const pub[kMPT_PUBKEY_SIZE],
+    uint8_t const new_pub[kMPT_PUBKEY_SIZE],
+    uint8_t const spending_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    uint8_t const new_spending_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    uint8_t const inbox_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    uint8_t const new_inbox_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    uint8_t const context_hash[kMPT_HALF_SHA_SIZE])
+{
+    if (!proof || !pub || !new_pub || !spending_ciphertext || !new_spending_ciphertext ||
+        !inbox_ciphertext || !new_inbox_ciphertext || !context_hash)
+        return -1;
+
+    secp256k1_context const* ctx = mpt_secp256k1_context();
+    if (!ctx)
+        return -1;
+
+    secp256k1_pubkey pk, pk_new;
+    if (secp256k1_ec_pubkey_parse(ctx, &pk, pub, kMPT_PUBKEY_SIZE) != 1)
+        return -1;
+
+    if (secp256k1_ec_pubkey_parse(ctx, &pk_new, new_pub, kMPT_PUBKEY_SIZE) != 1)
+        return -1;
+
+    secp256k1_pubkey s1, s2, s1_new, s2_new, i1, i2, i1_new, i2_new;
+    if (!mpt_make_ec_pair(spending_ciphertext, &s1, &s2) ||
+        !mpt_make_ec_pair(new_spending_ciphertext, &s1_new, &s2_new) ||
+        !mpt_make_ec_pair(inbox_ciphertext, &i1, &i2) ||
+        !mpt_make_ec_pair(new_inbox_ciphertext, &i1_new, &i2_new))
+        return -1;
+
+    if (secp256k1_rotate_holder_rotate_verify(
+            ctx,
+            proof,
+            &pk,
+            &pk_new,
+            &s1,
+            &s2,
+            &s1_new,
+            &s2_new,
+            &i1,
+            &i2,
+            &i1_new,
+            &i2_new,
+            context_hash) != 1)
+    {
+        return -1;
+    }
+
+    return 0;
+}
+
+int
+mpt_verify_holder_key_recovery_proof(
+    uint8_t const proof[SECP256K1_ROTATE_RECOVERY_KEY_PROOF_SIZE],
+    uint8_t const pubkey[kMPT_PUBKEY_SIZE],
+    uint8_t const context_hash[kMPT_HALF_SHA_SIZE])
+{
+    if (!proof || !pubkey || !context_hash)
+        return -1;
+
+    secp256k1_context const* ctx = mpt_secp256k1_context();
+    if (!ctx)
+        return -1;
+
+    secp256k1_pubkey pk;
+    if (secp256k1_ec_pubkey_parse(ctx, &pk, pubkey, kMPT_PUBKEY_SIZE) != 1)
+        return -1;
+
+    if (secp256k1_rotate_recovery_key_verify(ctx, proof, &pk, context_hash) != 1)
+        return -1;
+
+    return 0;
+}
+
+int
+mpt_verify_recover_balance_proof(
+    uint8_t const proof[SECP256K1_ROTATE_REENCRYPT_PROOF_SIZE],
+    uint8_t const pub[kMPT_PUBKEY_SIZE],
+    uint8_t const issuer_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    uint8_t const recovery_pubkey[kMPT_PUBKEY_SIZE],
+    uint8_t const new_spending_ciphertext[kMPT_ELGAMAL_TOTAL_SIZE],
+    uint8_t const context_hash[kMPT_HALF_SHA_SIZE])
+{
+    if (!proof || !pub || !issuer_ciphertext || !recovery_pubkey || !new_spending_ciphertext ||
+        !context_hash)
+        return -1;
+
+    secp256k1_context const* ctx = mpt_secp256k1_context();
+    if (!ctx)
+        return -1;
+
+    secp256k1_pubkey pk, pk_recovery;
+    if (secp256k1_ec_pubkey_parse(ctx, &pk, pub, kMPT_PUBKEY_SIZE) != 1)
+        return -1;
+
+    if (secp256k1_ec_pubkey_parse(ctx, &pk_recovery, recovery_pubkey, kMPT_PUBKEY_SIZE) != 1)
+        return -1;
+
+    secp256k1_pubkey e1, e2, s1_new, s2_new;
+    if (!mpt_make_ec_pair(issuer_ciphertext, &e1, &e2) ||
+        !mpt_make_ec_pair(new_spending_ciphertext, &s1_new, &s2_new))
+        return -1;
+
+    if (secp256k1_rotate_recover_balance_verify(
+            ctx, proof, &pk, &e1, &e2, &pk_recovery, &s1_new, &s2_new, context_hash) != 1)
+    {
+        return -1;
+    }
+
+    return 0;
 }
 }
