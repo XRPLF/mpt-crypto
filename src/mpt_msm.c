@@ -49,7 +49,7 @@
  * macro recording the value the static library itself was built
  * with, so this cannot be compared against the library directly. The
  * assertion pins the value checked by hand against the
- * secp256k1/0.7.1 recipe, which sets no override: a different value
+ * secp256k1/0.8.0 recipe, which sets no override: a different value
  * here, through a -D flag or through a changed upstream default on a
  * version bump, fails the build and calls for re-checking the recipe.
  * tests/test_mpt_msm.c, which compares against the public API, would
@@ -63,7 +63,7 @@
     defined(__GNUC__)
 _Static_assert(ECMULT_WINDOW_SIZE == 15 && WINDOW_G == 15,
                "ECMULT_WINDOW_SIZE must match the window libsecp256k1 was "
-               "built with (15 for secp256k1/0.7.1)");
+               "built with (15 for secp256k1/0.8.0)");
 #endif
 
 /* Public API. */

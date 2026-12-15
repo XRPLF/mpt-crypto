@@ -41,7 +41,7 @@ lock_version() {
     sed -nE "s|.*\"$1/([0-9][^#\"]*)#.*|\1|p" "${CONAN_LOCK}" | head -n1
 }
 
-# secp256k1's git tag is "v0.7.1"; conan.lock stores "0.7.1", so prefix "v".
+# secp256k1's git tag is "v0.8.0"; conan.lock stores "0.8.0", so prefix "v".
 SECP256K1_VERSION="v$(lock_version secp256k1)"
 OPENSSL_VERSION="$(lock_version openssl)"
 
@@ -53,7 +53,7 @@ fi
 # Integrity pins for the directly-fetched sources. This WASM path fetches deps
 # outside Conan (git tag / release tarball), so verify them the way Conan does
 # from conan.lock. Update these together with the versions above.
-SECP256K1_COMMIT="1a53f4961f337b4d166c25fce72ef0dc88806618"                       # tag v0.7.1
+SECP256K1_COMMIT="6e2c8bc4ecdc6e71dbe7a368f360d8d453ce435d"                       # tag v0.8.0
 OPENSSL_SHA256="a2157c2830efdec3788939b00c9b0638306d3f0bbb76dc4832ee503bb397df98" # openssl-3.6.5.tar.gz
 
 # Portable sha256 (Linux coreutils sha256sum; macOS shasum).
@@ -152,6 +152,7 @@ if [[ ! -f "${SECP256K1_BUILD}/lib/libsecp256k1.a" ]]; then
         -DSECP256K1_ENABLE_MODULE_SCHNORRSIG=OFF \
         -DSECP256K1_ENABLE_MODULE_MUSIG=OFF \
         -DSECP256K1_ENABLE_MODULE_ELLSWIFT=OFF \
+        -DSECP256K1_ENABLE_MODULE_SILENTPAYMENTS=OFF \
         -DSECP256K1_ECMULT_WINDOW_SIZE=15 \
         -DSECP256K1_ECMULT_GEN_KB=86
 
@@ -283,6 +284,8 @@ EXPORTS="${EXPORTS},_mpt_secp256k1_context"
 # ripple-keypairs (a separate secp256k1 seed), not the WASM CSPRNG.
 EXPORTS="${EXPORTS},_mpt_generate_blinding_factor"
 EXPORTS="${EXPORTS},_mpt_encrypt_amount,_mpt_decrypt_amount"
+EXPORTS="${EXPORTS},_mpt_decrypt_amount_with_bits_total"
+EXPORTS="${EXPORTS},_mpt_decrypt_amount_with_l1_bits_total"
 EXPORTS="${EXPORTS},_mpt_get_pedersen_commitment"
 # Per-transaction context-hash + proof entries. On each line the get_*_context_hash
 # and get_*_proof (generator) symbols ARE called by the @xrplf/mpt-crypto TS
@@ -335,10 +338,13 @@ EXPORTS="${EXPORTS},_generate_canonical_encrypted_zero,_secp256k1_ec_pubkey_pars
 #    TextDecoder.decode throw in Chrome ("ArrayBuffer must not be resizable"), which
 #    breaks the xrpl.js browser tests. Setting 0 keeps growth but reallocates a plain
 #    (non-resizable) buffer on each grow — browser-safe, and no fixed memory cap.
-#  - MAXIMUM_MEMORY=128MB: a defense-in-depth ceiling. The real working set is small
-#    and stable — dominated by secp256k1's static tables, with per-op allocations
-#    freed and reused, so it does not grow over time — and stays far below this cap.
-#    The ceiling just bounds a hypothetical runaway well under the 2GB default.
+#  - MAXIMUM_MEMORY=128MB: a defense-in-depth ceiling. The working set is secp256k1's
+#    static tables plus the BSGS lookup tables that the decrypt functions build on first
+#    use. At most two are kept, the default one and the most recently used other one,
+#    and the old one is freed before a new one is built. The default table fits well
+#    under this cap; wider widths or a larger l1 need larger tables, which may not. Per-op
+#    allocations are freed and reused; the ceiling bounds a hypothetical runaway well
+#    under the 2GB default.
 #  - EXPORTED_RUNTIME_METHODS: the TS marshalling layer needs HEAPU8 + ccall/cwrap.
 #  - ENVIRONMENT=web,node: the base .js/.mjs glues run under Node; a dedicated
 #    browser glue is re-linked below as web,worker (no Node branch) — see the links.
@@ -373,9 +379,11 @@ LINK_FLAGS=(
 # Both ESM glues use `new URL('mpt_crypto.wasm', import.meta.url)` so bundlers
 # auto-emit the .wasm as an asset instead of a runtime read. Keep the three links in
 # lockstep — they must wrap the byte-identical module.
-emcc "${LINK_FLAGS[@]}" -o "${OUT_DIR}/mpt_crypto.js"
+# Link with em++, not emcc: the module includes C++ (mpt_utility.cpp), and from
+# emsdk 6.0.6 emcc no longer links the C++ runtime by default (#154).
+em++ "${LINK_FLAGS[@]}" -o "${OUT_DIR}/mpt_crypto.js"
 wasm_sha_cjs="$(sha256_of "${OUT_DIR}/mpt_crypto.wasm")"
-emcc "${LINK_FLAGS[@]}" -sEXPORT_ES6=1 -o "${OUT_DIR}/mpt_crypto.mjs"
+em++ "${LINK_FLAGS[@]}" -sEXPORT_ES6=1 -o "${OUT_DIR}/mpt_crypto.mjs"
 wasm_sha_esm="$(sha256_of "${OUT_DIR}/mpt_crypto.wasm")"
 # Browser-only glue. -sENVIRONMENT=web,worker (overriding web,node) drops the Node
 # code path and its `node:` imports. Emscripten names the .wasm after the -o basename,
@@ -384,7 +392,7 @@ wasm_sha_esm="$(sha256_of "${OUT_DIR}/mpt_crypto.wasm")"
 # mpt_crypto.web.mjs would emit and reference a separate mpt_crypto.web.wasm.
 web_tmp="$(mktemp -d)"
 trap 'rm -rf "${web_tmp}"' EXIT
-emcc "${LINK_FLAGS[@]}" -sEXPORT_ES6=1 -sENVIRONMENT=web,worker -o "${web_tmp}/mpt_crypto.mjs"
+em++ "${LINK_FLAGS[@]}" -sEXPORT_ES6=1 -sENVIRONMENT=web,worker -o "${web_tmp}/mpt_crypto.mjs"
 wasm_sha_web="$(sha256_of "${web_tmp}/mpt_crypto.wasm")"
 mv "${web_tmp}/mpt_crypto.mjs" "${OUT_DIR}/mpt_crypto.web.mjs"
 
